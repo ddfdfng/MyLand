@@ -56,6 +56,18 @@ public partial class MainWindow
     double _lastKnownDuration;
     double _estimatedPos;
 
+    // true once the player has really told us a position for this track. Some players never do
+    // (the position stays 0): then we must not "correct" our own estimate back to 0 all the time
+    bool _playerReportsPosition;
+
+    // a player that is playing but has not updated its timeline for long: its last position is still
+    // valid, we only have to add the time that has passed (a browser reports only on play, pause and seek)
+    const double MaxExtrapolateSeconds = 4 * 3600;
+
+    DateTime _lastSessionCheckUtc = DateTime.MinValue;
+    DateTime _meterInitUtc = DateTime.MinValue;
+    MMDevice? _meterDevice;
+
     double _lastManualSeekPos = -1;
     DateTime _manualSeekLockUntilUtc = DateTime.MinValue;
 
@@ -82,6 +94,7 @@ public partial class MainWindow
                 {
                     _lastTickUtc = DateTime.UtcNow;
                     InitAudioMeter();
+                    ReevaluateSession();
                     _mediaTimer.Start();
                     Dispatcher.BeginInvoke(
                         new Action(UpdateTimelineAndWave),
@@ -103,13 +116,21 @@ public partial class MainWindow
             _mediaTimer.Stop();
             DetachSession();
             _audioMeter = null;
+            _meterDevice?.Dispose();
+            _meterDevice = null;
             _mmEnumerator?.Dispose();
             _mmEnumerator = null;
         };
     }
 
+    /// <summary>
+    /// The level meter belongs to the default output device. If the device changes (headphones plugged in,
+    /// Bluetooth connected) the old meter reads silence forever, so this is repeated every few seconds.
+    /// </summary>
     void InitAudioMeter()
     {
+        _meterInitUtc = DateTime.UtcNow;
+
         try
         {
             _mmEnumerator ??= new MMDeviceEnumerator();
@@ -117,6 +138,16 @@ public partial class MainWindow
                 DataFlow.Render,
                 Role.Multimedia
             );
+
+            if (_meterDevice != null && _audioMeter != null && _meterDevice.ID == device.ID)
+            {
+                device.Dispose();   // still the same device: keep the meter we have
+                return;
+            }
+
+            _audioMeter = null;
+            _meterDevice?.Dispose();
+            _meterDevice = device;
             _audioMeter = device.AudioMeterInformation;
         }
         catch
@@ -155,7 +186,12 @@ public partial class MainWindow
 
             _mediaManager.CurrentSessionChanged += (_, _) =>
             {
-                Dispatcher.BeginInvoke(new Action(AttachSession));
+                Dispatcher.BeginInvoke(new Action(ReevaluateSession));
+            };
+
+            _mediaManager.SessionsChanged += (_, _) =>
+            {
+                Dispatcher.BeginInvoke(new Action(ReevaluateSession));
             };
 
             AttachSession();
@@ -166,11 +202,99 @@ public partial class MainWindow
         }
     }
 
-    void AttachSession()
+    static bool IsSessionPlaying(GlobalSystemMediaTransportControlsSession session)
+    {
+        try
+        {
+            return session.GetPlaybackInfo()?.PlaybackStatus ==
+                   GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static bool SessionHasTimeline(GlobalSystemMediaTransportControlsSession session)
+    {
+        try
+        {
+            var t = session.GetTimelineProperties();
+            return (t.EndTime - t.StartTime).TotalSeconds >= 1;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Windows names one "current" session, but that is not always the one you are listening to (a paused
+    /// tab, or an app that reports no position at all). Prefer: the current one if it plays; else a session
+    /// that plays and knows its time; else any that plays; else the current one.
+    /// </summary>
+    GlobalSystemMediaTransportControlsSession? PickBestSession()
+    {
+        var manager = _mediaManager;
+        if (manager == null)
+            return null;
+
+        try
+        {
+            var current = manager.GetCurrentSession();
+            if (current != null && IsSessionPlaying(current))
+                return current;
+
+            GlobalSystemMediaTransportControlsSession? firstPlaying = null;
+
+            foreach (var candidate in manager.GetSessions())
+            {
+                if (!IsSessionPlaying(candidate))
+                    continue;
+
+                firstPlaying ??= candidate;
+
+                if (SessionHasTimeline(candidate))
+                    return candidate;
+            }
+
+            return firstPlaying ?? current;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static string? SessionId(GlobalSystemMediaTransportControlsSession? session)
+    {
+        try { return session?.SourceAppUserModelId; }
+        catch { return null; }
+    }
+
+    /// <summary>Switches to another player only when the best one really is a different app.</summary>
+    void ReevaluateSession()
+    {
+        _lastSessionCheckUtc = DateTime.UtcNow;
+
+        var best = PickBestSession();
+
+        if (best == null && _mediaSession == null)
+            return;
+
+        if (best != null && _mediaSession != null && SessionId(best) == SessionId(_mediaSession))
+            return;
+
+        AttachSession(best);
+    }
+
+    void AttachSession() => AttachSession(PickBestSession());
+
+    void AttachSession(GlobalSystemMediaTransportControlsSession? session)
     {
         DetachSession();
 
-        _mediaSession = _mediaManager?.GetCurrentSession();
+        _mediaSession = session;
 
         if (_mediaSession != null)
         {
@@ -182,6 +306,7 @@ public partial class MainWindow
         _mediaKey = "";
         _estimatedPos = 0;
         _lastKnownDuration = 0;
+        _playerReportsPosition = false;
         _lastManualSeekPos = -1;
         _manualSeekLockUntilUtc = DateTime.MinValue;
         _ignoreTimelineUntilUtc = DateTime.MinValue;
@@ -275,9 +400,12 @@ public partial class MainWindow
                 _mediaKey = key;
                 _lastKnownDuration = 0;
                 _estimatedPos = 0;
+                _playerReportsPosition = false;
                 _lastManualSeekPos = -1;
                 _manualSeekLockUntilUtc = DateTime.MinValue;
-                _ignoreTimelineUntilUtc = DateTime.MinValue;
+
+                // right after a track change the player may still report the old track's time for a moment
+                _ignoreTimelineUntilUtc = DateTime.UtcNow.AddMilliseconds(700);
 
                 MediaPos.Text = "0:00";
                 MediaDur.Text = "0:00";
@@ -361,6 +489,7 @@ public partial class MainWindow
         _phase = 0;
         _lastKnownDuration = 0;
         _estimatedPos = 0;
+        _playerReportsPosition = false;
         _lastManualSeekPos = -1;
         _manualSeekLockUntilUtc = DateTime.MinValue;
         _isScrubbing = false;
@@ -444,6 +573,9 @@ public partial class MainWindow
             if (duration >= 1)
                 _lastKnownDuration = duration;
 
+            if (reported > 0.05)
+                _playerReportsPosition = true;
+
             if (!_isScrubbing && !ShouldIgnoreReportedPosition(reported, playing, nowUtc))
             {
                 if (playing && timeline.LastUpdatedTime.Year > 1970)
@@ -452,7 +584,7 @@ public partial class MainWindow
                         (DateTimeOffset.Now - timeline.LastUpdatedTime)
                         .TotalSeconds;
 
-                    if (delta is > 0 and < 60)
+                    if (delta is > 0 and < MaxExtrapolateSeconds)
                     {
                         reported += delta * (info?.PlaybackRate ?? 1.0);
                     }
@@ -485,6 +617,14 @@ public partial class MainWindow
 
         _lastTickUtc = nowUtc;
 
+        // every couple of seconds make sure we still follow the player that is actually playing
+        if ((nowUtc - _lastSessionCheckUtc).TotalSeconds >= 2)
+            ReevaluateSession();
+
+        // ... and the level meter follows the current output device
+        if ((nowUtc - _meterInitUtc).TotalSeconds >= 4)
+            InitAudioMeter();
+
         double ratio = 0;
         var session = _mediaSession;
 
@@ -505,6 +645,9 @@ public partial class MainWindow
                 if (duration >= 1)
                     _lastKnownDuration = duration;
 
+                if (reported > 0.05)
+                    _playerReportsPosition = true;
+
                 if (!_isScrubbing && !ShouldIgnoreReportedPosition(reported, _isPlaying, nowUtc))
                 {
                     if (_isPlaying && timeline.LastUpdatedTime.Year > 1970)
@@ -513,7 +656,7 @@ public partial class MainWindow
                             (DateTimeOffset.Now -
                              timeline.LastUpdatedTime).TotalSeconds;
 
-                        if (delta is > 0 and < 60)
+                        if (delta is > 0 and < MaxExtrapolateSeconds)
                         {
                             reported +=
                                 delta * (info?.PlaybackRate ?? 1.0);
@@ -523,7 +666,8 @@ public partial class MainWindow
                     if (_lastKnownDuration >= 1)
                         reported = Math.Clamp(reported, 0, _lastKnownDuration);
 
-                    if (Math.Abs(reported - _estimatedPos) > 1.5 || (!_isPlaying && reported > 0.05))
+                    if (_playerReportsPosition &&
+                        (Math.Abs(reported - _estimatedPos) > 1.5 || (!_isPlaying && reported > 0.05)))
                         _estimatedPos = reported;
                 }
 
@@ -532,19 +676,20 @@ public partial class MainWindow
                     _estimatedPos += frameDt * (info?.PlaybackRate ?? 1.0);
                 }
 
-                double effectiveDuration = _lastKnownDuration >= 1
-                    ? _lastKnownDuration
-                    : Math.Max(180.0, _estimatedPos + 20.0);
+                bool knowsDuration = _lastKnownDuration >= 1;
+                bool knowsPosition = knowsDuration || _playerReportsPosition;
 
-                _estimatedPos = Math.Clamp(_estimatedPos, 0, effectiveDuration);
-                ratio = effectiveDuration > 0 ? _estimatedPos / effectiveDuration : 0;
+                if (knowsDuration)
+                    _estimatedPos = Math.Clamp(_estimatedPos, 0, _lastKnownDuration);
+
+                // a stream or an app that reports no time: the wave still moves with the sound,
+                // but there is no made-up position on it
+                ratio = knowsDuration ? _estimatedPos / _lastKnownDuration : 0;
 
                 if (!_isScrubbing)
                 {
-                    MediaPos.Text = FormatTime(_estimatedPos);
-                    MediaDur.Text = _lastKnownDuration >= 1
-                        ? FormatTime(_lastKnownDuration)
-                        : "--:--";
+                    MediaPos.Text = knowsPosition ? FormatTime(_estimatedPos) : "--:--";
+                    MediaDur.Text = knowsDuration ? FormatTime(_lastKnownDuration) : "--:--";
                 }
             }
             catch
@@ -651,7 +796,7 @@ public partial class MainWindow
 
     void WaveContainer_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (_mediaSession == null || WaveContainer.ActualWidth <= 1)
+        if (_mediaSession == null || WaveContainer.ActualWidth <= 1 || _lastKnownDuration < 1)
             return;
 
         _isScrubbing = true;
