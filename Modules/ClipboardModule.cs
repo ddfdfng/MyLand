@@ -2,10 +2,13 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Data;
 using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace Snowland.Modules;
 
@@ -17,6 +20,14 @@ public sealed class ClipboardItem : INotifyPropertyChanged
 
     /// <summary>Links are drawn in the accent colour; plain text needs no label at all.</summary>
     public bool IsUrl => Kind == "Посилання";
+
+    // ---- pictures (a screenshot, "copy image"): kept as a compressed PNG, shown as a small preview
+    public bool IsImage { get; init; }
+    public byte[]? ImageBytes { get; init; }
+    public string ImageHash { get; init; } = "";
+    public BitmapSource? Thumbnail { get; init; }
+    public int PixelWidth { get; init; }
+    public int PixelHeight { get; init; }
 
     DateTime _copiedAt;
     public DateTime CopiedAt
@@ -70,6 +81,10 @@ public sealed class ClipboardModule : IIslandModule
     /// <summary>How many unpinned entries are kept. Pinned ones never count and are never dropped.</summary>
     const int MaxItems = 30;
 
+    /// <summary>Pictures are heavy: at most this many unpinned ones, and at most this many bytes of PNG in total.</summary>
+    const int MaxImages = 8;
+    const long MaxImageBytes = 64L * 1024 * 1024;
+
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool AddClipboardFormatListener(IntPtr hwnd);
@@ -78,10 +93,15 @@ public sealed class ClipboardModule : IIslandModule
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
 
+    /// <summary>Changes every time anything is put on the clipboard: lets us skip what we have already seen.</summary>
+    [DllImport("user32.dll")]
+    static extern uint GetClipboardSequenceNumber();
+
     readonly ObservableCollection<ClipboardItem> _items = [];
     IntPtr _hookedHwnd = IntPtr.Zero;
     bool _filterAdded;
-    bool _suppressNextCapture;
+    DateTime _suppressUntilUtc = DateTime.MinValue;
+    uint _handledSeq;
     string _filter = "";
     double _lastTimeRefresh;
 
@@ -91,6 +111,12 @@ public sealed class ClipboardModule : IIslandModule
 
     /// <summary>The list the UI binds to: the same items, filtered by <see cref="Filter"/>.</summary>
     public ICollectionView View { get; }
+
+    /// <summary>
+    /// Raised (on the UI thread) when something was copied in another program: a new entry, or an old one copied
+    /// again. Never raised for what the island itself puts on the clipboard, nor for what was there at start.
+    /// </summary>
+    public event Action<ClipboardItem>? Captured;
 
     /// <summary>Search text. Empty shows everything.</summary>
     public string Filter
@@ -113,7 +139,8 @@ public sealed class ClipboardModule : IIslandModule
         View = CollectionViewSource.GetDefaultView(_items);
         View.Filter = o =>
             o is ClipboardItem it &&
-            (_filter.Length == 0 || it.Text.Contains(_filter, StringComparison.CurrentCultureIgnoreCase));
+            (_filter.Length == 0 ||
+             (it.IsImage ? it.Preview : it.Text).Contains(_filter, StringComparison.CurrentCultureIgnoreCase));
     }
 
     public void AttachToWindow(Window window)
@@ -150,7 +177,9 @@ public sealed class ClipboardModule : IIslandModule
         }
 
         AddClipboardFormatListener(_hookedHwnd);
-        CaptureCurrentClipboardText();
+
+        // what was already there when we started goes into the history quietly
+        CaptureCurrentClipboard(notify: false);
     }
 
     void OnThreadFilterMessage(ref MSG msg, ref bool handled)
@@ -164,13 +193,14 @@ public sealed class ClipboardModule : IIslandModule
         if (!IsEnabled)
             return;
 
-        if (_suppressNextCapture)
+        // the island's own copy (a click on a row) makes Windows report one or two updates: ignore them all
+        if (DateTime.UtcNow < _suppressUntilUtc)
         {
-            _suppressNextCapture = false;
+            _handledSeq = GetClipboardSequenceNumber();
             return;
         }
 
-        CaptureCurrentClipboardText();
+        CaptureCurrentClipboard(notify: true);
     }
 
     /// <summary>
@@ -199,34 +229,190 @@ public sealed class ClipboardModule : IIslandModule
         return false;
     }
 
-    public void CaptureCurrentClipboardText()
+    /// <summary>Text first (a copied table cell also carries a picture, and you want the text), then a picture.</summary>
+    public void CaptureCurrentClipboard(bool notify)
     {
+        uint seq = GetClipboardSequenceNumber();
+
+        // the same content as last time (the island was only opened): nothing to do, and no heavy work
+        if (seq != 0 && seq == _handledSeq)
+            return;
+
         try
         {
-            if (!Clipboard.ContainsText(TextDataFormat.UnicodeText) && !Clipboard.ContainsText())
-                return;
-
             if (IsMarkedPrivate())
+            {
+                _handledSeq = seq;
                 return;
+            }
 
-            string? raw = Clipboard.GetText(TextDataFormat.UnicodeText);
-            if (string.IsNullOrWhiteSpace(raw))
-                raw = Clipboard.GetText();
+            string? raw = null;
+            if (Clipboard.ContainsText(TextDataFormat.UnicodeText) || Clipboard.ContainsText())
+            {
+                raw = Clipboard.GetText(TextDataFormat.UnicodeText);
+                if (string.IsNullOrWhiteSpace(raw))
+                    raw = Clipboard.GetText();
+            }
 
-            if (string.IsNullOrWhiteSpace(raw))
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                string trimmed = raw!.Trim();
+                if (trimmed.Length > 4000)
+                    trimmed = trimmed[..4000];
+
+                var item = AddOrPromote(trimmed);
+                _handledSeq = seq;
+
+                if (notify)
+                    Captured?.Invoke(item);
+
                 return;
+            }
 
-            string trimmed = raw.Trim();
-            if (trimmed.Length > 4000)
-                trimmed = trimmed[..4000];
+            if (Clipboard.ContainsImage())
+            {
+                _handledSeq = seq;
+                _ = CaptureImageAsync(notify);
+                return;
+            }
 
-            AddOrPromote(trimmed);
+            // files, nothing at all, something we do not keep
+            _handledSeq = seq;
         }
         catch
         {
-            // Буфер може бути тимчасово зайнятий іншим процесом
+            // Буфер може бути тимчасово зайнятий іншим процесом: наступне оновлення спробує знову
         }
     }
+
+    // ---------------------------------------------------------------- pictures
+
+    static BitmapSource ToFrozen(BitmapSource src)
+    {
+        if (src.IsFrozen)
+            return src;
+
+        try
+        {
+            if (src.CanFreeze)
+            {
+                src.Freeze();
+                return src;
+            }
+        }
+        catch
+        {
+            // fall through to a copy
+        }
+
+        var copy = new CachedBitmap(src, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+        copy.Freeze();
+        return copy;
+    }
+
+    /// <summary>
+    /// A screenshot tool may still be filling the clipboard when the update arrives, so the picture is asked for
+    /// up to three times. The heavy part (PNG, fingerprint, preview) runs off the UI thread: no hitch on a 4K screenshot.
+    /// </summary>
+    async Task CaptureImageAsync(bool notify)
+    {
+        try
+        {
+            BitmapSource? source = null;
+
+            for (int attempt = 0; attempt < 3 && source == null; attempt++)
+            {
+                try
+                {
+                    if (Clipboard.ContainsImage())
+                    {
+                        var raw = Clipboard.GetImage();
+                        if (raw != null)
+                            source = ToFrozen(raw);
+                    }
+                }
+                catch
+                {
+                    // busy: try again in a moment
+                }
+
+                if (source == null)
+                    await Task.Delay(120);
+            }
+
+            if (source == null)
+                return;
+
+            var frozen = source;
+
+            var data = await Task.Run(() =>
+            {
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(frozen));
+                using var ms = new MemoryStream();
+                encoder.Save(ms);
+
+                byte[] bytes = ms.ToArray();
+                string hash = Convert.ToHexString(SHA1.HashData(bytes));
+
+                double scale = Math.Min(1.0, Math.Min(320.0 / frozen.PixelWidth, 200.0 / frozen.PixelHeight));
+                var thumb = new TransformedBitmap(frozen, new ScaleTransform(scale, scale));
+                thumb.Freeze();
+
+                return (bytes, hash, thumb, w: frozen.PixelWidth, h: frozen.PixelHeight);
+            });
+
+            var item = AddOrPromoteImage(data.bytes, data.hash, data.thumb, data.w, data.h);
+
+            if (notify)
+                Captured?.Invoke(item);
+        }
+        catch
+        {
+            // a picture we cannot read is simply not recorded
+        }
+    }
+
+    ClipboardItem AddOrPromoteImage(byte[] bytes, string hash, BitmapSource thumb, int width, int height)
+    {
+        var existing = _items.FirstOrDefault(i => i.IsImage && i.ImageHash == hash);
+        if (existing != null)
+        {
+            existing.CopiedAt = DateTime.Now;
+            MoveBelowPins(existing);
+            return existing;
+        }
+
+        var item = new ClipboardItem
+        {
+            IsImage = true,
+            ImageBytes = bytes,
+            ImageHash = hash,
+            Thumbnail = thumb,
+            PixelWidth = width,
+            PixelHeight = height,
+            Kind = "Зображення",
+            Preview = $"Зображення {width}×{height}",
+            CopiedAt = DateTime.Now
+        };
+
+        _items.Insert(PinnedCount(), item);
+        TrimItems();
+        return item;
+    }
+
+    void MoveBelowPins(ClipboardItem item)
+    {
+        if (item.IsPinned)
+            return;
+
+        int i = _items.IndexOf(item);
+        int target = PinnedCount();
+        if (i >= 0 && i != target)
+            _items.Move(i, target);
+    }
+
+    // ---------------------------------------------------------------- list
 
     int PinnedCount() => _items.Count(i => i.IsPinned);
 
@@ -236,25 +422,19 @@ public sealed class ClipboardModule : IIslandModule
         return flat.Length > 140 ? flat[..140].TrimEnd() + "…" : flat;
     }
 
-    void AddOrPromote(string text)
+    ClipboardItem AddOrPromote(string text)
     {
         for (int i = 0; i < _items.Count; i++)
         {
-            if (!string.Equals(_items[i].Text, text, StringComparison.Ordinal))
+            if (_items[i].IsImage || !string.Equals(_items[i].Text, text, StringComparison.Ordinal))
                 continue;
 
             var existing = _items[i];
             existing.CopiedAt = DateTime.Now;
 
             // an unpinned entry goes right under the pinned ones; a pinned one stays where it is
-            if (!existing.IsPinned)
-            {
-                int target = PinnedCount();
-                if (i != target)
-                    _items.Move(i, target);
-            }
-
-            return;
+            MoveBelowPins(existing);
+            return existing;
         }
 
         var item = new ClipboardItem
@@ -266,18 +446,44 @@ public sealed class ClipboardModule : IIslandModule
         };
 
         _items.Insert(PinnedCount(), item);
+        TrimItems();
+        return item;
+    }
 
+    /// <summary>Old unpinned entries leave: first by count, then pictures by number and by weight.</summary>
+    void TrimItems()
+    {
         while (_items.Count(i => !i.IsPinned) > MaxItems)
         {
-            for (int j = _items.Count - 1; j >= 0; j--)
-            {
-                if (_items[j].IsPinned)
-                    continue;
-
-                _items.RemoveAt(j);
+            if (!RemoveOldest(i => !i.IsPinned))
                 break;
-            }
         }
+
+        while (_items.Count(i => i.IsImage && !i.IsPinned) > MaxImages)
+        {
+            if (!RemoveOldest(i => i.IsImage && !i.IsPinned))
+                break;
+        }
+
+        while (_items.Where(i => i.IsImage && !i.IsPinned).Sum(i => (long)(i.ImageBytes?.Length ?? 0)) > MaxImageBytes)
+        {
+            if (!RemoveOldest(i => i.IsImage && !i.IsPinned))
+                break;
+        }
+    }
+
+    bool RemoveOldest(Func<ClipboardItem, bool> match)
+    {
+        for (int j = _items.Count - 1; j >= 0; j--)
+        {
+            if (!match(_items[j]))
+                continue;
+
+            _items.RemoveAt(j);
+            return true;
+        }
+
+        return false;
     }
 
     static bool IsUrl(string value)
@@ -288,20 +494,42 @@ public sealed class ClipboardModule : IIslandModule
         return uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps;
     }
 
+    /// <summary>Puts an entry back on the system clipboard (text or picture). The island does not record this as a new copy.</summary>
     public void CopyToClipboard(ClipboardItem? item)
     {
-        if (item == null || string.IsNullOrEmpty(item.Text))
+        if (item == null)
             return;
 
         try
         {
-            _suppressNextCapture = true;
+            _suppressUntilUtc = DateTime.UtcNow.AddMilliseconds(600);
+
+            if (item.IsImage)
+            {
+                if (item.ImageBytes == null)
+                    return;
+
+                var decoder = BitmapFrame.Create(
+                    new MemoryStream(item.ImageBytes),
+                    BitmapCreateOptions.None,
+                    BitmapCacheOption.OnLoad
+                );
+                decoder.Freeze();
+                Clipboard.SetImage(decoder);
+                item.CopiedAt = DateTime.Now;
+                MoveBelowPins(item);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(item.Text))
+                return;
+
             Clipboard.SetDataObject(item.Text, copy: true);
             AddOrPromote(item.Text);
         }
         catch
         {
-            _suppressNextCapture = false;
+            _suppressUntilUtc = DateTime.MinValue;
         }
     }
 
@@ -349,8 +577,9 @@ public sealed class ClipboardModule : IIslandModule
     {
         RefreshTimes();
 
+        // cheap: it does nothing unless the clipboard really changed since the last look
         if (IsEnabled)
-            CaptureCurrentClipboardText();
+            CaptureCurrentClipboard(notify: false);
     }
 
     public void OnIslandClosed() { }

@@ -125,6 +125,7 @@ public partial class MainWindow : Window
 
         ClipboardListControl.ItemsSource = _clipboardModule.View;
         _clipboardModule.View.CollectionChanged += (_, _) => UpdateClipboardHeader();
+        _clipboardModule.Captured += OnClipboardCaptured;
         SelectTab("Player");
 
         _modules.Add(new ClockModule(Clock));
@@ -184,6 +185,7 @@ public partial class MainWindow : Window
                 ApplyPosition();
                 ApplyCompactDate();
                 InitSettingsUi();
+                InitCopyToast();
 
                 ApplyClockPosition(animate: false);
 
@@ -327,6 +329,8 @@ public partial class MainWindow : Window
 
     void ApplyFullscreenStrip()
     {
+        CancelCopyToast();
+
         CompactContent.Visibility = Visibility.Collapsed;
         OpenContent.Visibility = Visibility.Collapsed;
         ApplyDecorState();
@@ -642,7 +646,9 @@ public partial class MainWindow : Window
 
     void UpdateCompactWidth()
     {
-        double target = _headphonesConnected ? HeadphonesCompactW : CompactW;
+        double target = _copyToastActive
+            ? ToastWidth
+            : (_headphonesConnected ? HeadphonesCompactW : CompactW);
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         Island.BeginAnimation(
             WidthProperty,
@@ -691,6 +697,10 @@ public partial class MainWindow : Window
 
         _open = open;
 
+        // opening while "copied" is showing: the strip gives way at once
+        if (open)
+            CancelCopyToast();
+
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         var dur = Dur(320);
 
@@ -736,6 +746,9 @@ public partial class MainWindow : Window
 
             // a half-typed search must not greet the next opening
             ClipboardSearchBox.Text = "";
+
+            // and the island always opens on the player, not on the tab it was left on
+            SelectTab("Player");
         }
     }
 

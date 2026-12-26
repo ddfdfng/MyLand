@@ -35,6 +35,7 @@ public sealed class Settings
     // ---- system
     public bool ShowCompactDate { get; set; } = true;
     public bool FullscreenStrip { get; set; } = true;
+    public bool CopyToast { get; set; } = true;
 
     /// <summary>Back to the factory look. Taskbar and autostart choices are not touched.</summary>
     public void ResetAppearance()
@@ -59,6 +60,7 @@ public sealed class Settings
 
         ShowCompactDate = true;
         FullscreenStrip = true;
+        CopyToast = true;
     }
 
     static string FilePath => Path.Combine(

@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using NAudio.CoreAudioApi;
@@ -47,6 +48,9 @@ public partial class MainWindow
     AudioMeterInformation? _audioMeter;
 
     string _mediaKey = "";
+    int _mediaGeneration;
+    ulong _lastCoverHash;
+    bool _hasCover;
 
     double _smoothLevel = 0.15;
     double _phase;
@@ -295,6 +299,7 @@ public partial class MainWindow
         DetachSession();
 
         _mediaSession = session;
+        _mediaGeneration++;
 
         if (_mediaSession != null)
         {
@@ -398,6 +403,9 @@ public partial class MainWindow
             if (key != _mediaKey)
             {
                 _mediaKey = key;
+                int gen = ++_mediaGeneration;
+                ulong previousHash = _lastCoverHash;
+
                 _lastKnownDuration = 0;
                 _estimatedPos = 0;
                 _playerReportsPosition = false;
@@ -410,10 +418,16 @@ public partial class MainWindow
                 MediaPos.Text = "0:00";
                 MediaDur.Text = "0:00";
 
-                await LoadCoverAsync(props.Thumbnail);
+                var result = await LoadCoverAsync(props.Thumbnail, session, gen, animate: true);
 
-                if (session != _mediaSession)
+                if (session != _mediaSession || gen != _mediaGeneration)
                     return;
+
+                // Браузер/SMTC часто віддає стару обкладинку ще 0.5–3 сек після зміни треку
+                if (!result.Loaded || result.Hash == previousHash)
+                {
+                    _ = PollCoverUntilChangedAsync(session, gen, previousHash);
+                }
             }
 
             _isPlaying =
@@ -433,57 +447,206 @@ public partial class MainWindow
         }
     }
 
-    async Task LoadCoverAsync(IRandomAccessStreamReference? thumbnail)
+    async Task PollCoverUntilChangedAsync(
+        GlobalSystemMediaTransportControlsSession session,
+        int expectedGen,
+        ulong previousHash)
+    {
+        int[] delaysMs = [450, 900, 1400];
+
+        foreach (int delay in delaysMs)
+        {
+            await Task.Delay(delay);
+
+            if (session != _mediaSession || expectedGen != _mediaGeneration)
+                return;
+
+            try
+            {
+                var props = await session.TryGetMediaPropertiesAsync();
+                if (session != _mediaSession || expectedGen != _mediaGeneration)
+                    return;
+
+                var result = await LoadCoverAsync(props.Thumbnail, session, expectedGen, animate: true);
+                if (session != _mediaSession || expectedGen != _mediaGeneration)
+                    return;
+
+                if (result.Loaded && result.Hash != previousHash)
+                    return;
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    async Task<(bool Loaded, ulong Hash)> LoadCoverAsync(
+        IRandomAccessStreamReference? thumbnail,
+        GlobalSystemMediaTransportControlsSession session,
+        int gen,
+        bool animate)
     {
         if (thumbnail == null)
         {
-            SetCover(null);
-            return;
+            if (session == _mediaSession && gen == _mediaGeneration)
+                SetCover(null, animate: true);
+            return (false, 0);
         }
 
         try
         {
             using var ras = await thumbnail.OpenReadAsync();
+            if (session != _mediaSession || gen != _mediaGeneration)
+                return (false, 0);
+
             using var ms = new MemoryStream();
             await ras.AsStreamForRead().CopyToAsync(ms);
-            ms.Position = 0;
+            if (session != _mediaSession || gen != _mediaGeneration)
+                return (false, 0);
 
+            byte[] bytes = ms.ToArray();
+            if (bytes.Length == 0)
+            {
+                if (session == _mediaSession && gen == _mediaGeneration)
+                    SetCover(null, animate: true);
+                return (false, 0);
+            }
+
+            ulong hash = ComputeFnv1a64(bytes);
+
+            using var decodeStream = new MemoryStream(bytes);
             var bmp = new BitmapImage();
             bmp.BeginInit();
             bmp.CacheOption = BitmapCacheOption.OnLoad;
             bmp.DecodePixelWidth = 120;
-            bmp.StreamSource = ms;
+            bmp.StreamSource = decodeStream;
             bmp.EndInit();
             bmp.Freeze();
 
-            SetCover(bmp);
+            if (session == _mediaSession && gen == _mediaGeneration)
+            {
+                bool hashChanged = hash != _lastCoverHash || !_hasCover;
+                _lastCoverHash = hash;
+                SetCover(bmp, animate && hashChanged);
+                return (true, hash);
+            }
+
+            return (false, 0);
         }
         catch
         {
-            SetCover(null);
+            if (session == _mediaSession && gen == _mediaGeneration)
+                SetCover(null, animate: true);
+            return (false, 0);
         }
     }
 
-    void SetCover(BitmapSource? bitmap)
+    static ulong ComputeFnv1a64(byte[] data)
     {
+        const ulong offset = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        ulong hash = offset;
+
+        for (int i = 0; i < data.Length; i++)
+        {
+            hash ^= data[i];
+            hash *= prime;
+        }
+
+        return hash;
+    }
+
+    void SetCover(BitmapSource? bitmap, bool animate = false)
+    {
+        CoverArt.Background = CoverFallbackBrush;
+
         if (bitmap == null)
         {
-            CoverArt.Background = CoverFallbackBrush;
+            _hasCover = false;
             CoverGlyph.Visibility = Visibility.Visible;
-        }
-        else
-        {
-            CoverArt.Background = new ImageBrush(bitmap)
+
+            if (!animate)
             {
-                Stretch = Stretch.UniformToFill
-            };
-            CoverGlyph.Visibility = Visibility.Collapsed;
+                CoverImageCurrent.BeginAnimation(UIElement.OpacityProperty, null);
+                CoverImageNext.BeginAnimation(UIElement.OpacityProperty, null);
+                CoverImageCurrent.Opacity = 0;
+                CoverImageNext.Opacity = 0;
+                CoverImageCurrent.Source = null;
+                CoverImageNext.Source = null;
+                return;
+            }
+
+            FadeElement(CoverImageCurrent, 0, 300, () => CoverImageCurrent.Source = null);
+            FadeElement(CoverImageNext, 0, 300, () => CoverImageNext.Source = null);
+            return;
         }
+
+        _hasCover = true;
+        int gen = _mediaGeneration;
+
+        if (!animate || CoverImageCurrent.Source == null)
+        {
+            CoverImageCurrent.BeginAnimation(UIElement.OpacityProperty, null);
+            CoverImageNext.BeginAnimation(UIElement.OpacityProperty, null);
+            CoverImageCurrent.Source = bitmap;
+            CoverImageCurrent.Opacity = 1;
+            CoverImageNext.Opacity = 0;
+            CoverImageNext.Source = null;
+            CoverGlyph.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        CoverGlyph.Visibility = Visibility.Collapsed;
+        CoverImageNext.BeginAnimation(UIElement.OpacityProperty, null);
+        CoverImageNext.Source = bitmap;
+        CoverImageNext.Opacity = 0;
+
+        var fadeIn = new DoubleAnimation
+        {
+            From = 0,
+            To = 1,
+            Duration = TimeSpan.FromMilliseconds(400),
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
+        };
+
+        fadeIn.Completed += (_, _) =>
+        {
+            if (gen != _mediaGeneration)
+                return;
+
+            CoverImageCurrent.BeginAnimation(UIElement.OpacityProperty, null);
+            CoverImageNext.BeginAnimation(UIElement.OpacityProperty, null);
+            CoverImageCurrent.Source = bitmap;
+            CoverImageCurrent.Opacity = 1;
+            CoverImageNext.Opacity = 0;
+            CoverImageNext.Source = null;
+        };
+
+        CoverImageNext.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+    }
+
+    static void FadeElement(UIElement element, double to, double ms, Action? onCompleted = null)
+    {
+        element.BeginAnimation(UIElement.OpacityProperty, null);
+
+        var anim = new DoubleAnimation
+        {
+            To = to,
+            Duration = TimeSpan.FromMilliseconds(ms),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+
+        if (onCompleted != null)
+            anim.Completed += (_, _) => onCompleted();
+
+        element.BeginAnimation(UIElement.OpacityProperty, anim);
     }
 
     void ShowNoMedia()
     {
         _mediaKey = "";
+        _mediaGeneration++;
+        _lastCoverHash = 0;
         _isPlaying = false;
         _smoothLevel = 0;
         _phase = 0;
@@ -496,7 +659,7 @@ public partial class MainWindow
 
         MediaTitle.Text = "Nothing playing";
         MediaArtist.Text = "Start a track and it shows up here";
-        SetCover(null);
+        SetCover(null, animate: false);
 
         MediaPlayIcon.Data = PlayGeo;
         SetMediaControls(false);

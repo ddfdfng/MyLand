@@ -405,6 +405,9 @@
                       Margin="16,0,18,0"
                       VerticalAlignment="Center"
                       Panel.ZIndex="2">
+                    <Grid.RenderTransform>
+                        <TranslateTransform x:Name="CompactSlide" Y="0"/>
+                    </Grid.RenderTransform>
 
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
@@ -507,6 +510,70 @@
                     </StackPanel>
                 </Grid>
 
+                <!-- COPY TOAST: what was just copied scrolls up into the small island for a moment -->
+                                <Grid x:Name="CopyToastContent"
+                      Margin="14,0,14,0"
+                      VerticalAlignment="Center"
+                      Visibility="Collapsed"
+                      Opacity="0"
+                      IsHitTestVisible="False"
+                      ClipToBounds="True"
+                      Panel.ZIndex="3">
+                    <Grid.RenderTransform>
+                        <TranslateTransform x:Name="ToastSlide" Y="36"/>
+                    </Grid.RenderTransform>
+
+                    <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Border x:Name="ToastIconHost"
+                                Grid.Column="0"
+                                Width="26"
+                                Height="26"
+                                CornerRadius="7"
+                                Margin="0,0,9,0"
+                                Background="#22FFFFFF"
+                                VerticalAlignment="Center"
+                                ClipToBounds="True">
+                            <Grid>
+                                <Path x:Name="ToastGlyph"
+                                      Width="13"
+                                      Height="13"
+                                      Stretch="Uniform"
+                                      Stroke="{DynamicResource AccentBrush}"
+                                      StrokeThickness="1.4"
+                                      StrokeLineJoin="Round"
+                                      Fill="Transparent"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center"
+                                      Data="M6,6 H15 V16 H6 Z M3,13 V3 H12"/>
+                                <Image x:Name="ToastImage"
+                                       Stretch="UniformToFill"
+                                       Visibility="Collapsed"/>
+                            </Grid>
+                        </Border>
+
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock x:Name="ToastTitle"
+                                       Text="Скопійовано"
+                                       Foreground="#7D8996"
+                                       FontSize="9.5"
+                                       FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <TextBlock x:Name="ToastText"
+                                       Foreground="#F0F6FC"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       MaxWidth="175"
+                                       TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+
+
                 <!-- OPEN MODE -->
                 <Grid x:Name="OpenContent"
                       Visibility="Collapsed"
@@ -596,19 +663,31 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
 
-                                <Border x:Name="CoverArt"
+                                                                <Border x:Name="CoverArt"
                                         Grid.Column="0"
                                         Width="52"
                                         Height="52"
                                         CornerRadius="10"
-                                        Background="#22FFFFFF">
-                                    <TextBlock x:Name="CoverGlyph"
-                                               Text="♪"
-                                               Foreground="#99C9E6FF"
-                                               FontSize="22"
-                                               HorizontalAlignment="Center"
-                                               VerticalAlignment="Center"/>
+                                        Background="#22FFFFFF"
+                                        ClipToBounds="True">
+                                    <Grid>
+                                        <TextBlock x:Name="CoverGlyph"
+                                                   Text="♪"
+                                                   Foreground="#99C9E6FF"
+                                                   FontSize="22"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"/>
+                                        <Image x:Name="CoverImageCurrent"
+                                               Stretch="UniformToFill"
+                                               Opacity="0"
+                                               RenderOptions.BitmapScalingMode="HighQuality"/>
+                                        <Image x:Name="CoverImageNext"
+                                               Stretch="UniformToFill"
+                                               Opacity="0"
+                                               RenderOptions.BitmapScalingMode="HighQuality"/>
+                                    </Grid>
                                 </Border>
+
 
                                 <StackPanel Grid.Column="1"
                                             Margin="10,0,8,0"
@@ -785,17 +864,57 @@
                                                         Tag="{Binding}"
                                                         MouseLeftButtonUp="ClipboardRow_Click">
                                                     <Border.ToolTip>
-                                                        <TextBlock Text="{Binding Text}"
-                                                                   MaxWidth="360"
-                                                                   MaxHeight="220"
-                                                                   TextWrapping="Wrap"
-                                                                   TextTrimming="CharacterEllipsis"/>
+                                                        <ToolTip DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}" Content="{Binding}">
+                                                            <ToolTip.ContentTemplate>
+                                                                <DataTemplate>
+                                                                    <Grid>
+                                                                        <TextBlock x:Name="TipText"
+                                                                                   Text="{Binding Text}"
+                                                                                   MaxWidth="360"
+                                                                                   MaxHeight="220"
+                                                                                   TextWrapping="Wrap"
+                                                                                   TextTrimming="CharacterEllipsis"/>
+                                                                        <Image x:Name="TipImage"
+                                                                               Source="{Binding Thumbnail}"
+                                                                               MaxWidth="320"
+                                                                               MaxHeight="200"
+                                                                               Visibility="Collapsed"/>
+                                                                    </Grid>
+                                                                    <DataTemplate.Triggers>
+                                                                        <DataTrigger Binding="{Binding IsImage}" Value="True">
+                                                                            <Setter TargetName="TipText" Property="Visibility" Value="Collapsed"/>
+                                                                            <Setter TargetName="TipImage" Property="Visibility" Value="Visible"/>
+                                                                        </DataTrigger>
+                                                                    </DataTemplate.Triggers>
+                                                                </DataTemplate>
+                                                            </ToolTip.ContentTemplate>
+                                                        </ToolTip>
                                                     </Border.ToolTip>
                                                     <Grid>
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="*"/>
                                                             <ColumnDefinition Width="Auto" MinWidth="54"/>
                                                         </Grid.ColumnDefinitions>
+
+                                                        <StackPanel x:Name="ImagePanel"
+                                                                    Grid.Column="0"
+                                                                    Orientation="Horizontal"
+                                                                    VerticalAlignment="Center"
+                                                                    Visibility="Collapsed">
+                                                            <Border CornerRadius="5" Background="#14FFFFFF" Padding="0">
+                                                                <Image Source="{Binding Thumbnail}"
+                                                                       Height="38"
+                                                                       MaxWidth="120"
+                                                                       Stretch="Uniform"
+                                                                       RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                            </Border>
+                                                            <TextBlock Text="{Binding Preview}"
+                                                                       Foreground="#C9D4DF"
+                                                                       FontSize="11"
+                                                                       Margin="10,0,0,0"
+                                                                       VerticalAlignment="Center"
+                                                                       TextTrimming="CharacterEllipsis"/>
+                                                        </StackPanel>
 
                                                         <TextBlock x:Name="RowText"
                                                                    Grid.Column="0"
@@ -870,6 +989,10 @@
                                                 </Border>
 
                                                 <DataTemplate.Triggers>
+                                                    <DataTrigger Binding="{Binding IsImage}" Value="True">
+                                                        <Setter TargetName="RowText" Property="Visibility" Value="Collapsed"/>
+                                                        <Setter TargetName="ImagePanel" Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
                                                     <DataTrigger Binding="{Binding IsUrl}" Value="True">
                                                         <Setter TargetName="RowText" Property="Foreground" Value="{DynamicResource AccentBrush}"/>
                                                     </DataTrigger>
@@ -1153,6 +1276,11 @@
                                         <ToggleButton x:Name="SwFullscreen" DockPanel.Dock="Right" Tag="Fullscreen"
                                                       Style="{StaticResource SwitchToggle}" Click="SettingsSwitch_Click"/>
                                         <TextBlock Text="Ховатись у грі й відео" Style="{StaticResource SetLabel}"/>
+                                    </DockPanel>
+                                    <DockPanel Grid.Column="2" LastChildFill="False">
+                                        <ToggleButton x:Name="SwCopyToast" DockPanel.Dock="Right" Tag="CopyToast"
+                                                      Style="{StaticResource SwitchToggle}" Click="SettingsSwitch_Click"/>
+                                        <TextBlock Text="Показ копіювання" Style="{StaticResource SetLabel}"/>
                                     </DockPanel>
                                 </Grid>
                                 <StackPanel Orientation="Horizontal" Margin="0,4,0,0">

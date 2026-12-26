@@ -133,7 +133,7 @@ public partial class MainWindow
 
     void ApplyCompactWidth()
     {
-        if (!_open && !_fullscreenActive)
+        if (!_open && !_fullscreenActive && !_copyToastActive)
         {
             Island.BeginAnimation(WidthProperty, null);
             Island.Width = _headphonesConnected ? HeadphonesCompactW : CompactW;
@@ -276,6 +276,7 @@ public partial class MainWindow
             SwStats.IsChecked = _settings.ShowSystemStats;
             SwDate.IsChecked = _settings.ShowCompactDate;
             SwFullscreen.IsChecked = _settings.FullscreenStrip;
+            SwCopyToast.IsChecked = _settings.CopyToast;
 
             SlOpacity.Value = _settings.IslandOpacity;
             SlRadius.Value = _settings.CornerRadius;
@@ -397,6 +398,12 @@ public partial class MainWindow
 
             case "Fullscreen":
                 _settings.FullscreenStrip = on;
+                break;
+
+            case "CopyToast":
+                _settings.CopyToast = on;
+                if (!on)
+                    HideCopyToast();
                 break;
 
             // these four already save themselves and refresh the tray menu
