@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Threading;
 
 namespace Snowland;
 
@@ -11,6 +12,9 @@ static class FullscreenHelper
     const int GWL_STYLE = -16;
     const long WS_CAPTION = 0x00C00000L;
     const long WS_THICKFRAME = 0x00040000L;
+
+    const int SM_CXSCREEN = 0;
+    const int SM_CYSCREEN = 1;
 
     [StructLayout(LayoutKind.Sequential)]
     struct RECT
@@ -38,6 +42,9 @@ static class FullscreenHelper
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
     static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll")]
+    static extern int GetSystemMetrics(int nIndex);
 
     public static bool IsAnyFullscreenAppActive(Window islandWindow)
     {
@@ -71,13 +78,48 @@ static class FullscreenHelper
         int w = rect.Right - rect.Left;
         int h = rect.Bottom - rect.Top;
 
-        int screenW = (int)SystemParameters.PrimaryScreenWidth;
-        int screenH = (int)SystemParameters.PrimaryScreenHeight;
+        int screenW = GetSystemMetrics(SM_CXSCREEN);
+        int screenH = GetSystemMetrics(SM_CYSCREEN);
+
+        if (screenW <= 0 || screenH <= 0)
+        {
+            screenW = (int)SystemParameters.PrimaryScreenWidth;
+            screenH = (int)SystemParameters.PrimaryScreenHeight;
+        }
 
         if (w <= 0 || h <= 0)
             return false;
 
         return rect.Left <= 0 && rect.Top <= 0 && w >= screenW && h >= screenH;
+    }
+
+    public static void SetBackgroundTimersPaused(
+        bool paused,
+        DispatcherTimer mediaTimer,
+        UIElement? snowCanvas,
+        UIElement? garlandCanvas,
+        bool snowEnabled,
+        bool garlandEnabled)
+    {
+        if (paused)
+        {
+            if (mediaTimer.IsEnabled)
+                mediaTimer.Stop();
+
+            if (snowCanvas != null)
+                snowCanvas.Visibility = Visibility.Collapsed;
+
+            if (garlandCanvas != null)
+                garlandCanvas.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            if (snowCanvas != null)
+                snowCanvas.Visibility = snowEnabled ? Visibility.Visible : Visibility.Collapsed;
+
+            if (garlandCanvas != null)
+                garlandCanvas.Visibility = garlandEnabled ? Visibility.Visible : Visibility.Collapsed;
+        }
     }
 
     static string GetWindowClassName(IntPtr hWnd)

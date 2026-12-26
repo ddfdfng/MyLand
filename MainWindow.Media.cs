@@ -99,7 +99,7 @@ public partial class MainWindow
                     _lastTickUtc = DateTime.UtcNow;
                     InitAudioMeter();
                     ReevaluateSession();
-                    _mediaTimer.Start();
+                    UpdateMediaTimerInterval();
                     Dispatcher.BeginInvoke(
                         new Action(UpdateTimelineAndWave),
                         DispatcherPriority.Render
@@ -668,6 +668,7 @@ public partial class MainWindow
         MediaDur.Text = "0:00";
 
         RenderEqualizerWave(0, 0);
+        UpdateMediaTimerInterval();
     }
 
     void SetMediaControls(bool enabled)
@@ -765,10 +766,34 @@ public partial class MainWindow
         }
     }
 
+    void UpdateMediaTimerInterval()
+    {
+        bool activeUi = IsVisible && WindowState != WindowState.Minimized && OpenContent.IsVisible;
+        if (!activeUi)
+        {
+            if (_mediaTimer.IsEnabled)
+                _mediaTimer.Stop();
+            return;
+        }
+
+        TimeSpan desired = _isPlaying
+            ? TimeSpan.FromMilliseconds(33)
+            : TimeSpan.FromMilliseconds(120);
+
+        if (_mediaTimer.Interval != desired)
+            _mediaTimer.Interval = desired;
+
+        if (!_mediaTimer.IsEnabled)
+            _mediaTimer.Start();
+    }
+
     void UpdateTimelineAndWave()
     {
-        if (!OpenContent.IsVisible)
+        if (!IsVisible || WindowState == WindowState.Minimized || !OpenContent.IsVisible)
+        {
+            UpdateMediaTimerInterval();
             return;
+        }
 
         var nowUtc = DateTime.UtcNow;
 
@@ -871,6 +896,8 @@ public partial class MainWindow
             _isScrubbing ? _scrubRatio : ratio,
             _smoothLevel
         );
+
+        UpdateMediaTimerInterval();
     }
 
     void RenderEqualizerWave(double ratio, double level)
@@ -909,7 +936,7 @@ public partial class MainWindow
         if (endX <= startX + 0.5)
             return Geometry.Empty;
 
-        const double step = 3.0;
+        const double step = 3.5;
         double f1 = 0.16;
         double f2 = 0.37;
         double mod = 0.65 + 0.35 * level;
@@ -924,22 +951,20 @@ public partial class MainWindow
             return midY + wave * envelope * amp;
         }
 
-        var figure = new PathFigure
+        var geometry = new StreamGeometry();
+        using (var ctx = geometry.Open())
         {
-            StartPoint = new Point(startX, EvalY(startX)),
-            IsClosed = false,
-            IsFilled = false
-        };
+            ctx.BeginFigure(new Point(startX, EvalY(startX)), isFilled: false, isClosed: false);
 
-        for (double x = startX + step; x <= endX; x += step)
-        {
-            figure.Segments.Add(new LineSegment(new Point(x, EvalY(x)), true));
+            for (double x = startX + step; x < endX; x += step)
+            {
+                ctx.LineTo(new Point(x, EvalY(x)), isStroked: true, isSmoothJoin: true);
+            }
+
+            ctx.LineTo(new Point(endX, EvalY(endX)), isStroked: true, isSmoothJoin: true);
         }
 
-        figure.Segments.Add(new LineSegment(new Point(endX, EvalY(endX)), true));
-
-        var geometry = new PathGeometry();
-        geometry.Figures.Add(figure);
+        geometry.Freeze();
         return geometry;
     }
 
